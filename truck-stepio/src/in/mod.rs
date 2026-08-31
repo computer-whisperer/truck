@@ -2418,7 +2418,16 @@ impl EdgeCurve {
     ) -> Result<Curve3D, StepConvertingError> {
         let mut curve = match curve {
             CurveAny::Line(_) => Curve3D::Line(Line(p, q)),
-            CurveAny::BoundedCurve(b) => b.as_ref().try_into()?,
+            CurveAny::BoundedCurve(b) => {
+                // An `edge_curve` may reference a bounded curve that extends
+                // past the edge's vertices (Onshape, for one, shares a single
+                // B-spline across the edges of a blend). The edge is the
+                // sub-range between its vertices, so trim to it — as lines
+                // and conics already are.
+                let mut c: Curve3D = b.as_ref().try_into()?;
+                trim_bounded_curve_to_vertices(&mut c, p, q);
+                c
+            }
             CurveAny::Conic(curve) => match curve.as_ref() {
                 Conic::Circle(circle) => {
                     let mat =
@@ -2986,5 +2995,59 @@ impl TryFrom<&ItemDefinedTransformation> for Matrix4 {
         let mat1: Self = (&value.transform_item_1).try_into()?;
         let mat2: Self = (&value.transform_item_2).try_into()?;
         Ok(mat2 * mat1.invert().unwrap())
+    }
+}
+
+/// Cuts a B-spline / NURBS edge curve down to the span between the edge's
+/// vertices `p` and `q` when its ends do not already coincide with them.
+///
+/// Leaves the curve untouched when either vertex cannot be located on it
+/// (the downstream conversion then fails as it did before).
+fn trim_bounded_curve_to_vertices(curve: &mut Curve3D, p: Point3, q: Point3) {
+    fn trim<C>(c: &mut C, p: Point3, q: Point3)
+    where C: ParametricCurve3D
+            + BoundedCurve
+            + Cut
+            + Invertible
+            + Clone
+            + SearchNearestParameter<D1, Point = Point3> {
+        let (t0, t1) = c.range_tuple();
+        if c.subs(t0).near(&p) && c.subs(t1).near(&q) {
+            return;
+        }
+        // "on the curve" = within 0.1 % of the chord, so the check scales
+        // with the model's units.
+        let on_curve_tol = c.subs(t0).distance(c.subs(t1)).max(TOLERANCE) * 1.0e-3;
+        let locate = |pt: Point3| {
+            c.search_nearest_parameter(pt, None, 100)
+                .filter(|&t| c.subs(t).distance(pt) <= on_curve_tol)
+        };
+        let (Some(tp), Some(tq)) = (locate(p), locate(q)) else {
+            return;
+        };
+        let (a, b, reverse) = if tp <= tq {
+            (tp, tq, false)
+        } else {
+            (tq, tp, true)
+        };
+        let span = t1 - t0;
+        // `cut(t)` keeps `[t0, t]` in `self` and returns `[t, t1]`.
+        let mut tail = if a > t0 + span * 1.0e-9 {
+            c.cut(a)
+        } else {
+            c.clone()
+        };
+        if b < t1 - span * 1.0e-9 {
+            let _ = tail.cut(b);
+        }
+        if reverse {
+            tail.invert();
+        }
+        *c = tail;
+    }
+    match curve {
+        Curve3D::BSplineCurve(c) => trim(c, p, q),
+        Curve3D::NurbsCurve(c) => trim(c, p, q),
+        _ => {}
     }
 }
