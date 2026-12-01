@@ -259,7 +259,9 @@ impl PolyBoundaryPiece {
         let mut vec = bdry3d
             .into_iter()
             .flat_map(|pt| {
-                let (mut u, mut v) = match sp(surface, pt, previous) {
+                let found =
+                    sp(surface, pt, previous).or_else(|| pole_parameter(surface, pt, previous));
+                let (mut u, mut v) = match found {
                     Some(hint) => hint,
                     None => return vec![None],
                 };
@@ -306,6 +308,38 @@ impl PolyBoundaryPiece {
             }
         }
         Some(Self(vec))
+    }
+}
+
+/// Parameter of `pt` when it is a pole of `surface`: a side of the
+/// parameter domain that the surface maps to a single point (the apex of
+/// a three-sided patch, for one).
+///
+/// The Newton iterations behind `sp` cannot land there: the derivative
+/// along the collapsed side is zero, so the Jacobian is singular exactly
+/// at the answer. Every parameter on the side is an answer; the one
+/// nearest `hint` is returned, so the boundary reaches the pole without
+/// a jump. The step along the pole to the next boundary point is made
+/// by the caller.
+fn pole_parameter<S: PreMeshableSurface>(
+    surface: &S,
+    pt: Point3,
+    hint: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    const SAMPLES: usize = 8;
+    let (urange, vrange) = surface.try_range_tuple();
+    let ((u0, u1), (v0, v1)) = (urange?, vrange?);
+    let lerp = |(a, b): (f64, f64), i: usize| a + (b - a) * i as f64 / SAMPLES as f64;
+    let u_side = |u: f64| (0..=SAMPLES).all(|i| surface.subs(u, lerp((v0, v1), i)).near(&pt));
+    let v_side = |v: f64| (0..=SAMPLES).all(|i| surface.subs(lerp((u0, u1), i), v).near(&pt));
+    if let Some(u) = [u0, u1].into_iter().find(|u| u_side(*u)) {
+        let v = hint.map_or((v0 + v1) / 2.0, |(_, v)| f64::clamp(v, v0, v1));
+        Some((u, v))
+    } else if let Some(v) = [v0, v1].into_iter().find(|v| v_side(*v)) {
+        let u = hint.map_or((u0 + u1) / 2.0, |(u, _)| f64::clamp(u, u0, u1));
+        Some((u, v))
+    } else {
+        None
     }
 }
 

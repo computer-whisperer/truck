@@ -165,3 +165,93 @@ fn robust_closed() {
         .remove_unused_attrs();
     assert_eq!(mesh.shell_condition(), ShellCondition::Closed);
 }
+
+/// A three-sided patch: the `u = 0` side of the surface collapses to the
+/// apex vertex, where no Newton search for the parameter converges.
+#[test]
+fn three_sided_patch_with_pole() {
+    use truck_topology::compress::*;
+    let apex = Point3::new(0.0, 0.0, 1.0);
+    let ctrl = vec![
+        vec![apex, apex, apex],
+        vec![
+            Point3::new(0.5, -0.3, 0.8),
+            Point3::new(0.5, 0.0, 0.9),
+            Point3::new(0.5, 0.3, 0.8),
+        ],
+        vec![
+            Point3::new(1.0, -0.6, 0.0),
+            Point3::new(1.0, 0.0, 0.3),
+            Point3::new(1.0, 0.6, 0.0),
+        ],
+    ];
+    let knot = KnotVec::bezier_knot(2);
+    let bezier = |pts: Vec<Point3>| Curve::BSplineCurve(BSplineCurve::new(knot.clone(), pts));
+    let column = |j: usize| ctrl.iter().map(|row| row[j]).collect::<Vec<_>>();
+    let edges = vec![
+        CompressedEdge {
+            vertices: (0, 1),
+            curve: bezier(column(0)),
+        },
+        CompressedEdge {
+            vertices: (1, 2),
+            curve: bezier(ctrl[2].clone()),
+        },
+        CompressedEdge {
+            vertices: (0, 2),
+            curve: bezier(column(2)),
+        },
+    ];
+    let surface = BSplineSurface::new((knot.clone(), knot.clone()), ctrl.clone());
+    let edge = |index, orientation| CompressedEdgeIndex { index, orientation };
+    let shell = CompressedShell {
+        vertices: vec![apex, ctrl[2][0], ctrl[2][2]],
+        edges,
+        faces: vec![CompressedFace {
+            boundaries: vec![vec![edge(0, true), edge(1, true), edge(2, false)]],
+            orientation: true,
+            surface: Surface::BSplineSurface(surface.clone()),
+        }],
+    };
+    for (name, meshed) in [
+        ("triangulation", shell.triangulation(0.01)),
+        ("robust_triangulation", shell.robust_triangulation(0.01)),
+    ] {
+        let poly = meshed.faces[0]
+            .surface
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name}: the face was not meshed"));
+        let positions = poly.positions();
+        assert!(
+            positions.iter().any(|p| p.near(&apex)),
+            "{name}: the mesh does not reach the apex"
+        );
+        // The mesh covers the patch: its area is the surface's, to the
+        // tessellation's accuracy.
+        let area = |pts: [Point3; 3]| (pts[1] - pts[0]).cross(pts[2] - pts[0]).magnitude() / 2.0;
+        let mesh_area: f64 = poly
+            .faces()
+            .triangle_iter()
+            .map(|t| {
+                area([
+                    positions[t[0].pos],
+                    positions[t[1].pos],
+                    positions[t[2].pos],
+                ])
+            })
+            .sum();
+        const N: usize = 400;
+        let at = |i: usize, j: usize| surface.subs(i as f64 / N as f64, j as f64 / N as f64);
+        let exact: f64 = (0..N)
+            .flat_map(|i| (0..N).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                area([at(i, j), at(i + 1, j), at(i + 1, j + 1)])
+                    + area([at(i, j), at(i + 1, j + 1), at(i, j + 1)])
+            })
+            .sum();
+        assert!(
+            f64::abs(mesh_area - exact) < 0.01 * exact,
+            "{name}: mesh area {mesh_area}, surface area {exact}"
+        );
+    }
+}
