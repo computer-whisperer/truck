@@ -1407,10 +1407,38 @@ impl TryFrom<&BSplineCurveAny> for Curve3D {
     fn try_from(value: &BSplineCurveAny) -> Result<Self, Self::Error> {
         use BSplineCurveAny::*;
         Ok(match value {
-            NonRationalBSplineCurve(bsp) => Self::BSplineCurve(bsp.as_ref().try_into()?),
-            RationalBSplineCurve(bsp) => Self::NurbsCurve(bsp.as_ref().try_into()?),
+            NonRationalBSplineCurve(bsp) => {
+                let mut curve: BSplineCurve<Point3> = bsp.as_ref().try_into()?;
+                if let Some(domain) = unclamped_domain(curve.knot_vec(), curve.degree()) {
+                    cut_to_domain(&mut curve, domain);
+                }
+                Self::BSplineCurve(curve)
+            }
+            RationalBSplineCurve(bsp) => {
+                let mut curve: NurbsCurve<Vector4> = bsp.as_ref().try_into()?;
+                if let Some(domain) = unclamped_domain(curve.knot_vec(), curve.degree()) {
+                    cut_to_domain(&mut curve, domain);
+                }
+                Self::NurbsCurve(curve)
+            }
         })
     }
+}
+
+/// The span `[u_degree, u_n]` a B-spline is defined on, when its knot vector
+/// runs past it; `None` for a clamped one, which is defined on all of it.
+///
+/// A periodic B-spline is written with an unclamped knot vector. Outside the
+/// span the basis functions do not sum to one, so the curve falls away to the
+/// origin, and here the whole knot vector is the parameter range.
+fn unclamped_domain(knots: &KnotVec, degree: usize) -> Option<(f64, f64)> {
+    let (front, back) = (degree, (knots.len() - 1).checked_sub(degree)?);
+    (!knots.is_clamped(degree) && knots[front] < knots[back]).then(|| (knots[front], knots[back]))
+}
+
+fn cut_to_domain<C: Cut>(curve: &mut C, (t0, t1): (f64, f64)) {
+    let _ = curve.cut(t1);
+    *curve = curve.cut(t0);
 }
 
 /// `conic`
@@ -1928,9 +1956,31 @@ impl TryFrom<&BSplineSurfaceAny> for Surface {
     #[inline(always)]
     fn try_from(value: &BSplineSurfaceAny) -> Result<Self, Self::Error> {
         use BSplineSurfaceAny::*;
+        // [`unclamped_domain`], in both directions.
+        macro_rules! cut_to_domain {
+            ($surface: ident) => {
+                let (udegree, vdegree) = ($surface.udegree(), $surface.vdegree());
+                if let Some((u0, u1)) = unclamped_domain($surface.uknot_vec(), udegree) {
+                    let _ = $surface.ucut(u1);
+                    $surface = $surface.ucut(u0);
+                }
+                if let Some((v0, v1)) = unclamped_domain($surface.vknot_vec(), vdegree) {
+                    let _ = $surface.vcut(v1);
+                    $surface = $surface.vcut(v0);
+                }
+            };
+        }
         Ok(match value {
-            NonRationalBSplineSurface(bsp) => Surface::BSplineSurface(bsp.try_into()?),
-            RationalBSplineSurface(bsp) => Surface::NurbsSurface(bsp.try_into()?),
+            NonRationalBSplineSurface(bsp) => {
+                let mut surface: BSplineSurface<Point3> = bsp.try_into()?;
+                cut_to_domain!(surface);
+                Surface::BSplineSurface(surface)
+            }
+            RationalBSplineSurface(bsp) => {
+                let mut surface: NurbsSurface<Vector4> = bsp.try_into()?;
+                cut_to_domain!(surface);
+                Surface::NurbsSurface(surface)
+            }
         })
     }
 }
@@ -3010,6 +3060,8 @@ fn trim_bounded_curve_to_vertices(curve: &mut Curve3D, p: Point3, q: Point3) {
             + Cut
             + Invertible
             + Clone
+            + ParameterTransform
+            + Concat<C, Output = C>
             + SearchNearestParameter<D1, Point = Point3> {
         let (t0, t1) = c.range_tuple();
         if c.subs(t0).near(&p) && c.subs(t1).near(&q) {
@@ -3022,6 +3074,21 @@ fn trim_bounded_curve_to_vertices(curve: &mut Curve3D, p: Point3, q: Point3) {
             c.search_nearest_parameter(pt, None, 100)
                 .filter(|&t| c.subs(t).distance(pt) <= on_curve_tol)
         };
+        // On a closed curve `p` and `q` do not bound a span by themselves: the
+        // edge runs forward from `p`, over the seam if need be, and is the
+        // whole loop when the two are one vertex.
+        if c.subs(t0).near(&c.subs(t1)) {
+            let Some(from_p) = locate_on_loop(c, p).and_then(|t| started_at(c, t)) else {
+                return;
+            };
+            *c = from_p;
+            if !p.near(&q) {
+                if let Some(t) = locate_on_loop(c, q) {
+                    let _ = c.cut(t);
+                }
+            }
+            return;
+        }
         let (Some(tp), Some(tq)) = (locate(p), locate(q)) else {
             return;
         };
@@ -3044,6 +3111,38 @@ fn trim_bounded_curve_to_vertices(curve: &mut Curve3D, p: Point3, q: Point3) {
             tail.invert();
         }
         *c = tail;
+    }
+    /// `pt`'s parameter on a closed curve. Its chord is zero, so "on the
+    /// curve" scales with its extent instead.
+    fn locate_on_loop<C>(c: &C, pt: Point3) -> Option<f64>
+    where C: ParametricCurve3D + BoundedCurve + SearchNearestParameter<D1, Point = Point3> {
+        const SAMPLES: usize = 16;
+        let (t0, t1) = c.range_tuple();
+        let extent = (1..SAMPLES)
+            .map(|i| c.subs(t0 + (t1 - t0) * i as f64 / SAMPLES as f64))
+            .map(|x| x.distance(c.subs(t0)))
+            .fold(0.0, f64::max);
+        c.search_nearest_parameter(pt, None, 100)
+            .filter(|t| (t0..=t1).contains(t))
+            .filter(|&t| c.subs(t).distance(pt) <= extent * 1.0e-3)
+    }
+    /// The closed curve `c`, cut at `t` and rejoined at its old ends.
+    fn started_at<C>(c: &C, t: f64) -> Option<C>
+    where C: ParametricCurve3D
+            + BoundedCurve
+            + Cut
+            + Clone
+            + ParameterTransform
+            + Concat<C, Output = C> {
+        let (t0, t1) = c.range_tuple();
+        let span = t1 - t0;
+        if t - t0 <= span * 1.0e-9 || t1 - t <= span * 1.0e-9 {
+            return Some(c.clone());
+        }
+        let mut head = c.clone();
+        let tail = head.cut(t);
+        head.parameter_transform(1.0, span);
+        tail.try_concat(&head).ok()
     }
     match curve {
         Curve3D::BSplineCurve(c) => trim(c, p, q),
