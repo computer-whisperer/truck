@@ -632,10 +632,26 @@ impl<V: Homogeneous> BSplineSurface<V> {
     }
 }
 
+/// `t`, brought into the range of `knots` when the surface is periodic along
+/// them. `period` is asked only for a parameter outside the range.
+fn wrap_parameter(knots: &KnotVec, t: f64, period: impl FnOnce() -> Option<f64>) -> f64 {
+    let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+    if t0 <= t && t <= t1 {
+        return t;
+    }
+    period().map_or(t, |period| t0 + (t - t0).rem_euclid(period))
+}
+
+fn near_points<P: ControlPoint<f64>>(p: &P, q: &P) -> bool {
+    (0..P::DIM).all(|i| f64::abs(p[i] - q[i]) < TOLERANCE)
+}
+
 impl<P: ControlPoint<f64>> ParametricSurface for BSplineSurface<P> {
     type Point = P;
     type Vector = P::Diff;
     fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Self::Vector {
+        let u = wrap_parameter(&self.knot_vecs.0, u, || self.u_period());
+        let v = wrap_parameter(&self.knot_vecs.1, v, || self.v_period());
         let (degree0, degree1) = self.degrees();
         let BSplineSurface {
             knot_vecs: (ref uknot_vec, ref vknot_vec),
@@ -650,6 +666,28 @@ impl<P: ControlPoint<f64>> ParametricSurface for BSplineSurface<P> {
             }
         }
         sum
+    }
+    /// The length of the u range when the surface closes on itself in u: it is
+    /// clamped there and its first and last rows of control points coincide.
+    fn u_period(&self) -> Option<f64> {
+        let (knots, pts) = (&self.knot_vecs.0, &self.control_points);
+        (pts.len() > 2
+            && knots.is_clamped(self.udegree())
+            && pts[0]
+                .iter()
+                .zip(&pts[pts.len() - 1])
+                .all(|(p, q)| near_points(p, q)))
+        .then(|| knots.range_length())
+    }
+    /// As [`u_period`](Self::u_period), in v.
+    fn v_period(&self) -> Option<f64> {
+        let (knots, pts) = (&self.knot_vecs.1, &self.control_points);
+        (pts[0].len() > 2
+            && knots.is_clamped(self.vdegree())
+            && pts
+                .iter()
+                .all(|row| near_points(&row[0], &row[row.len() - 1])))
+        .then(|| knots.range_length())
     }
     #[inline(always)]
     fn subs(&self, u: f64, v: f64) -> P { P::from_vec(self.der_mn(0, 0, u, v)) }
