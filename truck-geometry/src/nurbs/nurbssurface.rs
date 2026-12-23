@@ -560,6 +560,10 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParametricSurfa
     type Point = V::Point;
     type Vector = <V::Point as EuclideanSpace>::Diff;
     #[inline(always)]
+    fn u_period(&self) -> Option<f64> { self.0.u_period() }
+    #[inline(always)]
+    fn v_period(&self) -> Option<f64> { self.0.v_period() }
+    #[inline(always)]
     fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Self::Vector {
         if m < 7 && n < 7 {
             let mut ders = [[V::zero(); 8]; 8];
